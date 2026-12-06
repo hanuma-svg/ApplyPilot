@@ -100,7 +100,7 @@ def page(title: str, body: str, nav: bool = True) -> str:
     if nav:
         n = ('<nav><strong>ApplyPilot</strong><a href="/">Jobs</a><a href="/applications">Applications</a>'
              '<a href="/profile">Profile</a><a href="/discovery">Discovery</a>'
-             '<form method="post" action="/logout"><button>Log out</button></form></nav>')
+             '<form method="post" action="/logout"><button>Log out</button></form></nav>' + scheduler_banner())
     return (f"<!DOCTYPE html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             f"<title>{html.escape(title)}</title><style>{CSS}</style></head><body>{n}{body}</body></html>")
 
@@ -176,12 +176,47 @@ def profile_page(msg: str = "") -> str:
                 f"<h3>Resume (plain text)</h3><textarea name=resume rows=18>{e(res)}</textarea><br><button>Save</button></form>")
 
 
+def fmt_time(iso: str | None) -> str:
+    if not iso:
+        return "never"
+    try:
+        from datetime import UTC, datetime
+        return datetime.fromisoformat(iso).astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return e(iso)
+
+
+def scheduler_banner() -> str:
+    """Shown on every page when the last scheduled or manual run failed."""
+    from applypilot import scheduler
+    st = scheduler.read_state()
+    if st.get("last_status") != "error":
+        return ""
+    return (f"<p class=err>Last discovery run failed ({e(fmt_time(st.get('last_finished')))}). "
+            f"<a href='/discovery'>Details</a></p>")
+
+
 def discovery_page(msg: str = "") -> str:
     from applypilot import scheduler
+    st = scheduler.status()
     logs = "".join(f"<li><a href='/discovery/log?name={e(n)}'>{e(n)}</a></li>" for n in scheduler.recent_logs(10)) or "<li class=muted>none yet</li>"
-    iv = os.environ.get("DISCOVERY_INTERVAL_HOURS", "")
-    sched = f"every {e(iv)}h" if iv and float(iv) > 0 else "disabled (set DISCOVERY_INTERVAL_HOURS)"
-    return page("Discovery", f"<h2>Discovery</h2>{f'<p>{e(msg)}</p>' if msg else ''}<p>Schedule: {sched}</p>"
+    if st["enabled"]:
+        sched = f"every {st['interval_hours']:g}h; next run {fmt_time(st['next_run'])}"
+    else:
+        sched = "disabled (DISCOVERY_INTERVAL_HOURS=0)"
+    if st["running"]:
+        last = "running now"
+    elif st["last_status"] == "ok":
+        s2 = st["last_stats"] or {}
+        last = f"ok at {fmt_time(st['last_finished'])}" + (
+            f" ({s2.get('new', 0)} new, {s2.get('dupes', 0)} duplicates, {s2.get('errors', 0)} search errors)" if s2 else "")
+    elif st["last_status"] == "error":
+        last = (f"<span class=err>FAILED at {fmt_time(st['last_finished'])}</span>: {e(st['last_error'])} "
+                f"({st['failures']} in a row)")
+    else:
+        last = "no run yet"
+    return page("Discovery", f"<h2>Discovery</h2>{f'<p>{e(msg)}</p>' if msg else ''}"
+                f"<p>Schedule: {sched}</p><p>Last run ({e(st['last_trigger'] or '-')}): {last}</p>"
                 "<form method=post action=/discovery/run><button>Run discovery now</button></form><h3>Recent runs</h3><ul>"
                 f"{logs}</ul>")
 
@@ -208,7 +243,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if not getattr(self, "_head", False):
+            self.wfile.write(data)
 
     def _redirect(self, to: str, headers: dict | None = None):
         self._send(303, "", headers={"Location": to, **(headers or {})})
@@ -233,6 +269,10 @@ class Handler(BaseHTTPRequestHandler):
     def _same_origin(self) -> bool:
         origin = self.headers.get("Origin")
         return origin is None or urlparse(origin).netloc == self.headers.get("Host")
+
+    def do_HEAD(self):  # uptime monitors often probe with HEAD; same status and headers, no body
+        self._head = True
+        self.do_GET()
 
     # routes
     def do_GET(self):
@@ -332,10 +372,9 @@ def make_server(host: str, port: int) -> ThreadingHTTPServer:
 def serve(host: str = "0.0.0.0", port: int = 8080) -> None:
     srv = make_server(host, port)
     from applypilot import scheduler
-    try:
-        scheduler.start_background(float(os.environ.get("DISCOVERY_INTERVAL_HOURS", "0") or 0))
-    except ValueError:
-        print("Ignoring invalid DISCOVERY_INTERVAL_HOURS", flush=True)
+    hours = scheduler.interval_hours_from_env()
+    scheduler.start_background(hours)
+    print(f"Scheduled discovery: {'every %gh' % hours if hours else 'disabled'}", flush=True)
     if not os.environ.get("DASHBOARD_PASSWORD"):
         print("WARNING: DASHBOARD_PASSWORD not set; login disabled, nothing is served except /health", flush=True)
     print(f"Serving dashboard on http://{host}:{port} (data dir: {APP_DIR})", flush=True)

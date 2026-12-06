@@ -246,3 +246,41 @@ def test_default_profile_has_no_invented_facts():
     p = json.loads((r.files(applypilot) / "defaults" / "profile.json").read_text())
     assert p["personal"]["email"] == "" and p["resume_facts"]["preserved_companies"] == []
     assert p["education"]["graduation_year"] == 2028
+
+
+def test_location_filter_accepts_nested_and_flat_config(data_dir):
+    from applypilot.discovery.jobspy import _load_location_config, _location_ok
+    acc, rej = _load_location_config({"location": {"accept_patterns": ["India"], "reject_patterns": ["USA"]}})
+    assert _location_ok("KA, India", acc, rej) and not _location_ok("NY, USA", acc, rej)
+    assert _location_ok("Remote, USA", acc, rej)  # remote always accepted
+    acc, rej = _load_location_config({"location_accept": ["Bengaluru"]})
+    assert _location_ok("Bengaluru", acc, rej)
+
+
+def test_jobspy_rows_dedupe_on_store(data_dir):
+    import pandas as pd
+
+    from applypilot import database
+    from applypilot.discovery.jobspy import store_jobspy_results
+    database.init_db()
+    df = pd.DataFrame([{"job_url": "https://i/1", "title": "Dev Intern", "company": "Acme", "location": "KA, India",
+                        "description": "d", "site": "indeed", "min_amount": None, "max_amount": None,
+                        "currency": None, "interval": None, "job_url_direct": None}])
+    conn = database.get_connection()
+    assert store_jobspy_results(conn, df, "q")[0] == 1
+    assert store_jobspy_results(conn, df, "q") == (0, 1)
+
+
+def test_pipeline_discovery_switches(data_dir, monkeypatch):
+    from applypilot import config, pipeline
+    calls = []
+    monkeypatch.setattr("applypilot.discovery.jobspy.run_discovery", lambda: calls.append("jobspy"))
+    monkeypatch.setattr("applypilot.discovery.workday.run_workday_discovery", lambda workers=1: calls.append("workday"))
+    monkeypatch.setattr("applypilot.discovery.smartextract.run_smart_extract", lambda workers=1: calls.append("smart"))
+    monkeypatch.setattr(config, "load_search_config", lambda: {"enable_workday": False, "enable_smartextract": False})
+    stats = pipeline._run_discover()
+    assert calls == ["jobspy"] and stats["workday"] == "disabled"
+    monkeypatch.setattr(config, "load_search_config", lambda: {})
+    calls.clear()
+    pipeline._run_discover()
+    assert calls == ["jobspy", "workday", "smart"]

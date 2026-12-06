@@ -17,28 +17,32 @@ from applypilot.llm import get_client
 
 log = logging.getLogger(__name__)
 
+MAX_CONSECUTIVE_FAILURES = 3
+
 
 # ── Scoring Prompt ────────────────────────────────────────────────────────
 
-SCORE_PROMPT = """You are a job fit evaluator. Given a candidate's resume and a job description, score how well the candidate fits the role.
+SCORE_PROMPT = """You are a job fit evaluator for an early-career candidate (a student looking for internships and entry-level roles). Given the candidate's resume and preferences and a job posting, score how well the candidate fits.
 
-SCORING CRITERIA:
-- 9-10: Perfect match. Candidate has direct experience in nearly all required skills and qualifications.
-- 7-8: Strong match. Candidate has most required skills, minor gaps easily bridged.
-- 5-6: Moderate match. Candidate has some relevant skills but missing key requirements.
-- 3-4: Weak match. Significant skill gaps, would need substantial ramp-up.
-- 1-2: Poor match. Completely different field or experience level.
+SCORING SCALE (use the whole range, be consistent):
+- 9-10: Internship or entry-level role in a target area (software engineering, full stack, frontend, backend, AI/ML), location acceptable, and the candidate already has most of the named skills.
+- 7-8: Good match: target area and acceptable location, candidate has several named skills, gaps are learnable.
+- 5-6: Partial: relevant area but key skills missing, or location/eligibility is doubtful.
+- 3-4: Weak: different specialisation, or needs clearly more experience than the candidate has.
+- 1-2: Wrong field, senior or experienced-only role, or the candidate is ineligible (location, graduation year, citizenship).
 
-IMPORTANT FACTORS:
-- Weight technical skills heavily (programming languages, frameworks, tools)
-- Consider transferable experience (automation, scripting, API work)
-- Factor in the candidate's project experience
-- Be realistic about experience level vs. job requirements (years of experience, seniority)
+RULES:
+- Use only what the resume and preferences actually say. Never assume skills or experience the candidate has not listed.
+- Requiring 2+ years of professional experience, or a senior title, caps the score at 3.
+- Penalise clear mismatches with the candidate's stated location, role types and graduation year.
+- Base the score on the posting's real requirements, not on how well it is written.
 
-RESPOND IN EXACTLY THIS FORMAT (no other text):
+RESPOND IN EXACTLY THIS FORMAT (no other text, one line each):
 SCORE: [1-10]
-KEYWORDS: [comma-separated ATS keywords from the job description that match or could match the candidate]
-REASONING: [2-3 sentences explaining the score]"""
+KEYWORDS: [comma-separated skills from the posting that the candidate has or could credibly claim]
+REASONING: [2-3 sentences: why this score, naming the specific matching skills or gaps]
+MISSING: [required qualifications or skills the candidate does not show on the resume, or "none"]
+ELIGIBILITY: [concerns about location, graduation year, work authorisation, duration or similar, or "none"]"""
 
 
 def _parse_score_response(response: str) -> dict:
@@ -53,6 +57,8 @@ def _parse_score_response(response: str) -> dict:
     score = 0
     keywords = ""
     reasoning = response
+    missing = ""
+    eligibility = ""
 
     for line in response.split("\n"):
         line = line.strip()
@@ -66,8 +72,23 @@ def _parse_score_response(response: str) -> dict:
             keywords = line.replace("KEYWORDS:", "").strip()
         elif line.startswith("REASONING:"):
             reasoning = line.replace("REASONING:", "").strip()
+        elif line.startswith("MISSING:"):
+            missing = line.replace("MISSING:", "").strip()
+        elif line.startswith("ELIGIBILITY:"):
+            eligibility = line.replace("ELIGIBILITY:", "").strip()
 
-    return {"score": score, "keywords": keywords, "reasoning": reasoning}
+    return {"score": score, "keywords": keywords, "reasoning": reasoning, "missing": missing,
+            "eligibility": eligibility}
+
+
+def format_reasoning(r: dict) -> str:
+    """Stored in jobs.score_reasoning: line 1 keywords, then the explanation, missing skills, eligibility."""
+    lines = [r.get("keywords", ""), r.get("reasoning", "")]
+    if r.get("missing") and r["missing"].lower() != "none":
+        lines.append(f"Missing: {r['missing']}")
+    if r.get("eligibility") and r["eligibility"].lower() != "none":
+        lines.append(f"Eligibility: {r['eligibility']}")
+    return "\n".join(lines)
 
 
 def _preferences_text() -> str:
@@ -108,11 +129,11 @@ def score_job(resume_text: str, job: dict) -> dict:
 
     try:
         client = get_client()
-        response = client.chat(messages, max_tokens=512, temperature=0.2)
+        response = client.chat(messages, max_tokens=600, temperature=0.0)
         return _parse_score_response(response)
     except Exception as e:
         log.error("LLM error scoring job '%s': %s", job.get("title", "?"), e)
-        return {"score": 0, "keywords": "", "reasoning": f"LLM error: {e}"}
+        return {"score": 0, "keywords": "", "reasoning": f"LLM error: {e}", "failed": True}
 
 
 def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
@@ -151,29 +172,36 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
     errors = 0
     results: list[dict] = []
 
+    consecutive_failures = 0
     for job in jobs:
         result = score_job(resume_text, job)
         result["url"] = job["url"]
         completed += 1
 
-        if result["score"] == 0:
+        if result.get("failed") or result["score"] == 0:
+            # Leave fit_score NULL so the job is retried on the next run instead of being stuck at 0.
             errors += 1
-
+            consecutive_failures += 1
+            log.warning("[%d/%d] not scored: %s (%s)", completed, len(jobs), job.get("title", "?")[:60],
+                        str(result.get("reasoning", ""))[:200])
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                log.error("Stopping after %d failures in a row (API key, quota or model problem?). "
+                          "%d jobs left unscored for the next run.", consecutive_failures, len(jobs) - completed)
+                break
+            continue
+        consecutive_failures = 0
         results.append(result)
+        # Commit each score immediately: a crash or restart keeps what was already paid for.
+        conn.execute(
+            "UPDATE jobs SET fit_score = ?, score_reasoning = ?, scored_at = ? WHERE url = ?",
+            (result["score"], format_reasoning(result), datetime.now(timezone.utc).isoformat(), result["url"]),
+        )
+        conn.commit()
 
         log.info(
             "[%d/%d] score=%d  %s",
             completed, len(jobs), result["score"], job.get("title", "?")[:60],
         )
-
-    # Write scores to DB
-    now = datetime.now(timezone.utc).isoformat()
-    for r in results:
-        conn.execute(
-            "UPDATE jobs SET fit_score = ?, score_reasoning = ?, scored_at = ? WHERE url = ?",
-            (r["score"], f"{r['keywords']}\n{r['reasoning']}", now, r["url"]),
-        )
-    conn.commit()
 
     elapsed = time.time() - t0
     log.info("Done: %d scored in %.1fs (%.1f jobs/sec)", len(results), elapsed, len(results) / elapsed if elapsed > 0 else 0)

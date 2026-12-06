@@ -130,7 +130,7 @@ def jobs_page() -> str:
     tr = ""
     for r in rows:
         score = f"{r['fit_score']}/10" if r["fit_score"] else "unscored"
-        reason = (r["score_reasoning"] or "").split("\n")[-1][:240]
+        reason = " | ".join((r["score_reasoning"] or "").split("\n")[1:])[:420]
         tr += (f"<tr><td><a href='{e(r['url'])}' target=_blank rel=noopener>{e(r['title'])}</a><div class=muted>{e(r['company'] or r['site'])} &middot; {e(r['site'])}</div></td>"
                f"<td>{e(r['location'])}</td><td>{score}</td><td class=muted>{e(reason)}</td>"
                f"<td><form method=post action=/applications/add><input type=hidden name=job_url value='{e(r['url'])}'>"
@@ -148,9 +148,19 @@ def applications_page(msg: str = "") -> str:
         if a["prepared_answers"]:
             try:
                 d = json.loads(a["prepared_answers"])
-                prep = ("<details><summary>Prepared draft</summary><div class=card>"
-                        f"<b>Why interested</b><p>{e(d.get('why_interested'))}</p><b>Cover note</b><p>{e(d.get('cover_note'))}</p>"
-                        f"<b>Missing info (you must supply)</b><p>{e(', '.join(d.get('missing_info', [])) or 'none')}</p>"
+                warn = "".join(f"<p class=err>Check: {e(w)}</p>" for w in d.get("warnings", []))
+                need = ""
+                if d.get("missing_info"):
+                    need = f"<p class=err><b>Missing info (you must supply):</b> {e(', '.join(d['missing_info']))}</p>"
+                qa = "".join(
+                    f"<p><b>{e(x['question'])}</b><br>" + (
+                        "<span class=err>Needs your input</span>" if x.get("needs_input") else e(x["answer"])) + "</p>"
+                    for x in d.get("answers", []))
+                prep = ("<details><summary>Prepared draft (AI-generated, review before use)</summary><div class=card>"
+                        "<p class=err><b>DRAFT.</b> Written by AI from your saved profile and resume. Review and edit it; "
+                        "nothing has been sent anywhere.</p>"
+                        f"{warn}{need}<b>Why interested</b><p>{e(d.get('why_interested'))}</p>"
+                        f"<b>Cover note</b><p>{e(d.get('cover_note'))}</p>{qa}"
                         f"<b>Eligibility concerns</b><p>{e(', '.join(d.get('eligibility_concerns', [])) or 'none')}</p></div></details>")
             except ValueError:
                 pass
@@ -176,13 +186,31 @@ def profile_page(msg: str = "") -> str:
                 f"<h3>Resume (plain text)</h3><textarea name=resume rows=18>{e(res)}</textarea><br><button>Save</button></form>")
 
 
+def ai_check() -> str:
+    """One tiny LLM call (about 20 tokens) to prove the configured provider and model work. Never prints the key."""
+    import re
+    try:
+        from applypilot.llm import _detect_provider, get_client
+        base, model, _key = _detect_provider()
+        host = urlparse(base).netloc
+        t0 = time.time()
+        reply = get_client().chat([{"role": "user", "content": "Reply with the single word OK."}],
+                                  max_tokens=16, temperature=0.0)
+        return f"AI check passed: {host}, model {model}, {time.time() - t0:.1f}s, reply: {reply.strip()[:40]!r}"
+    except Exception as ex:
+        msg = re.sub(r"(key=|Bearer\s+)[^\s&'\"]+", r"\1***", str(ex))
+        return f"AI check FAILED: {msg[:300]}"
+
+
 def discovery_page(msg: str = "") -> str:
     from applypilot import scheduler
     logs = "".join(f"<li><a href='/discovery/log?name={e(n)}'>{e(n)}</a></li>" for n in scheduler.recent_logs(10)) or "<li class=muted>none yet</li>"
     iv = os.environ.get("DISCOVERY_INTERVAL_HOURS", "")
     sched = f"every {e(iv)}h" if iv and float(iv) > 0 else "disabled (set DISCOVERY_INTERVAL_HOURS)"
     return page("Discovery", f"<h2>Discovery</h2>{f'<p>{e(msg)}</p>' if msg else ''}<p>Schedule: {sched}</p>"
-                "<form method=post action=/discovery/run><button>Run discovery now</button></form><h3>Recent runs</h3><ul>"
+                "<form method=post action=/discovery/run><button>Run discovery now</button></form>"
+                "<form method=post action=/ai/test><button>Test AI connection</button> "
+                "<span class=muted>one tiny request, shows the model used</span></form><h3>Recent runs</h3><ul>"
                 f"{logs}</ul>")
 
 
@@ -286,6 +314,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect("/login", {"Set-Cookie": f"{COOKIE}=; Max-Age=0; {self._secure_cookie_attrs()}"})
             if not self._authed():
                 return self._send(401, "unauthorized", "text/plain")
+            if path == "/ai/test":
+                return self._send(200, discovery_page(ai_check()))
             if path == "/applications/add":
                 tracking.create_application(form.get("job_url", ""), form.get("company", ""), form.get("title", ""))
                 return self._redirect("/applications")

@@ -20,3 +20,28 @@ Use the repo `Dockerfile` (Settings > Build > Dockerfile; clear the custom build
 - Applications are never submitted by the dashboard. "Draft answers" produces a draft for you to review; you apply yourself and set the status.
 - `applypilot apply` (autonomous submission) needs the Claude Code CLI and a desktop Chrome and is not supported on this deployment.
 - Scores are 1-10 (existing scorer), shown as `n/10`.
+
+## Backup, restore and rollback
+
+**What is stored:** everything lives under `APPLYPILOT_DIR` (`/data` on Railway, the `applypilot-data` volume):
+`applypilot.db` (jobs and tracked applications), `profile.json`, `resume.txt`, `searches.yaml`,
+`scheduler_state.json`, `logs/`, `backups/`, and the auto-generated `.session_key`.
+
+**Back up (do this regularly; a volume is not a backup):**
+- Dashboard: Profile page, "download everything". Returns a zip with a consistent database snapshot, profile,
+  resume, settings, tailored resumes and cover letters. It never contains `.session_key`, `.env` or any password or API key.
+- CLI on the service: `applypilot backup /data/backups/manual.zip` (or `railway ssh` into the service and run it).
+- Automatic: after every scheduled run the app keeps the newest 7 `backups/auto-*.zip` on the volume. These guard against
+  bad edits or a corrupt database, not against losing the volume, so download one to your own machine now and then.
+
+**Restore:** `applypilot restore backup.zip --yes` on the service (upload the zip to `/data` first, or restore locally and
+copy). The restore checks every file's SHA-256 and the database integrity before changing anything, rejects unexpected
+paths, and saves the current data to `backups/pre-restore-<time>.zip` first, so a mistaken restore can itself be undone.
+It leaves `.session_key` alone, so you stay logged in. Restart the service afterwards.
+
+**Roll back a bad deploy:** Railway keeps the previous deployments listed under the service's Deployments tab; use
+"Rollback" on the last good one. Trial plans delete removed images after 24 hours, so roll back promptly, or
+redeploy the last good commit from GitHub. Rolling back never touches the volume, and database changes in this project
+are additive (new columns only), so older code keeps working with newer data.
+
+**Never** delete or recreate the volume to "fix" something; take a backup first.

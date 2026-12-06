@@ -359,6 +359,42 @@ def prepare(app_id: int = typer.Argument(..., help="Tracked application id.")) -
 
 
 @app.command()
+def backup(path: str = typer.Argument("", help="Output .zip (default: <data dir>/backups/manual-<time>.zip).")) -> None:
+    """Write a backup of the database, profile, resume and settings (no secrets)."""
+    _bootstrap()
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from applypilot import backup as bk
+    from applypilot.config import APP_DIR
+
+    dest = Path(path) if path else APP_DIR / "backups" / f"manual-{datetime.now(UTC):%Y%m%dT%H%M%S}.zip"
+    console.print(f"Backup written to {bk.write_backup(dest)}")
+
+
+@app.command()
+def restore(
+    path: str = typer.Argument(..., help="Backup .zip to restore."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm replacing current data (it is saved first)."),
+) -> None:
+    """Restore a backup. Current data is saved to backups/pre-restore-<time>.zip first."""
+    _bootstrap()
+    from pathlib import Path
+
+    from applypilot import backup as bk
+
+    if not yes:
+        console.print("[red]Refusing without --yes.[/red] This replaces the database, profile and resume.")
+        raise typer.Exit(2)
+    try:
+        result = bk.restore_backup(Path(path).read_bytes())
+    except (ValueError, OSError) as e:
+        console.print(f"[red]Restore failed, nothing changed:[/red] {e}")
+        raise typer.Exit(1) from e
+    console.print(f"Restored {len(result['restored'])} files. Previous data: {result['previous_data_saved_to']}")
+
+
+@app.command()
 def doctor() -> None:
     """Check your setup and diagnose missing requirements."""
     import shutil

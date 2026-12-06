@@ -153,6 +153,10 @@ _ALL_COLUMNS: dict[str, str] = {
     "site": "TEXT",
     "strategy": "TEXT",
     "discovered_at": "TEXT",
+    "company": "TEXT",
+    "dedupe_key": "TEXT",
+    "job_level": "TEXT",
+    "location_class": "TEXT",
     # Enrichment
     "full_description": "TEXT",
     "application_url": "TEXT",

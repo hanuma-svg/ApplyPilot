@@ -123,7 +123,7 @@ def jobs_page() -> str:
     from applypilot.database import get_connection, init_db
     init_db()
     rows = get_connection().execute(
-        "SELECT url,title,site,location,salary,fit_score,score_reasoning FROM jobs "
+        "SELECT url,title,site,company,location,salary,fit_score,score_reasoning FROM jobs "
         "ORDER BY fit_score IS NULL, fit_score DESC, discovered_at DESC LIMIT 300").fetchall()
     if not rows:
         return page("Jobs", "<h2>Jobs</h2><p class=muted>No jobs discovered yet. Run discovery from the Discovery page.</p>")
@@ -131,10 +131,10 @@ def jobs_page() -> str:
     for r in rows:
         score = f"{r['fit_score']}/10" if r["fit_score"] else "unscored"
         reason = (r["score_reasoning"] or "").split("\n")[-1][:240]
-        tr += (f"<tr><td><a href='{e(r['url'])}' target=_blank rel=noopener>{e(r['title'])}</a><div class=muted>{e(r['site'])}</div></td>"
+        tr += (f"<tr><td><a href='{e(r['url'])}' target=_blank rel=noopener>{e(r['title'])}</a><div class=muted>{e(r['company'] or r['site'])} &middot; {e(r['site'])}</div></td>"
                f"<td>{e(r['location'])}</td><td>{score}</td><td class=muted>{e(reason)}</td>"
                f"<td><form method=post action=/applications/add><input type=hidden name=job_url value='{e(r['url'])}'>"
-               f"<input type=hidden name=title value='{e(r['title'])}'><input type=hidden name=company value='{e(r['site'])}'>"
+               f"<input type=hidden name=title value='{e(r['title'])}'><input type=hidden name=company value='{e(r['company'] or r['site'])}'>"
                f"<button>Track</button></form></td></tr>")
     return page("Jobs", f"<h2>Jobs ({len(rows)})</h2><table><tr><th>Role</th><th>Location</th><th>Fit</th><th>Why</th><th></th></tr>{tr}</table>")
 

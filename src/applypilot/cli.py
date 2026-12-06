@@ -336,7 +336,7 @@ def dashboard() -> None:
 
 @app.command()
 def serve(
-    port: int = typer.Option(int(os.environ.get("PORT", 8080)), help="Port to listen on."),
+    port: int = typer.Option(int(os.environ.get("PORT", "8080")), help="Port to listen on."),
     host: str = typer.Option("0.0.0.0", help="Host to bind."),
 ) -> None:
     """Serve the HTML dashboard over HTTP (for hosted deployments)."""
@@ -347,11 +347,11 @@ def serve(
     from applypilot.view import generate_dashboard
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             try:
                 body = Path(generate_dashboard()).read_bytes()
                 code = 200
-            except Exception as e:  # keep the server alive on errors
+            except Exception as e:  # noqa: BLE001 - keep the server alive
                 body = f"Dashboard error: {e}".encode()
                 code = 500
             self.send_response(code)

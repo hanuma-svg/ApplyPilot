@@ -81,8 +81,10 @@ def _load_location_config(search_cfg: dict) -> tuple[list[str], list[str]]:
 
     Falls back to sensible defaults if not defined in the YAML.
     """
-    accept = search_cfg.get("location_accept", [])
-    reject = search_cfg.get("location_reject_non_remote", [])
+    # The shipped example YAML nests these under `location:`; accept both layouts.
+    nested = search_cfg.get("location") if isinstance(search_cfg.get("location"), dict) else {}
+    accept = search_cfg.get("location_accept") or nested.get("accept_patterns") or []
+    reject = search_cfg.get("location_reject_non_remote") or nested.get("reject_patterns") or []
     return accept, reject
 
 

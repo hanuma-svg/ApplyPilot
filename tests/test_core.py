@@ -284,3 +284,17 @@ def test_pipeline_discovery_switches(data_dir, monkeypatch):
     calls.clear()
     pipeline._run_discover()
     assert calls == ["jobspy", "workday", "smart"]
+
+
+def test_scheduler_skips_score_without_llm_key(data_dir, monkeypatch):
+    import subprocess
+    from applypilot import scheduler
+    for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL"):
+        monkeypatch.delenv(k, raising=False)
+    seen = []
+    monkeypatch.setattr(scheduler.subprocess, "run", lambda cmd, **k: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    scheduler.run_once()
+    assert seen[0][-2:] == ["discover", "enrich"]
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    scheduler.run_once()
+    assert seen[1][-1] == "score"

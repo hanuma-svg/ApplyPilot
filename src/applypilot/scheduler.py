@@ -21,6 +21,9 @@ RUN_TIMEOUT = int(os.environ.get("DISCOVERY_TIMEOUT_MIN", "60")) * 60
 
 def run_once(stages: str = STAGES) -> dict:
     """Run discovery now. Returns {"status": "skipped"|"ok"|"error", "log": path}. Never runs concurrently."""
+    if not any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL")):
+        # Without an LLM key the score stage aborts the whole run; still discover and enrich.
+        stages = ",".join(x for x in stages.split(",") if x != "score")
     APP_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     lock = open(LOCK_PATH, "w")

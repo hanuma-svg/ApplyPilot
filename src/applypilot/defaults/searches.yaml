@@ -5,6 +5,9 @@ queries:
   - {query: "frontend developer intern", tier: 2}
   - {query: "AI ML intern", tier: 2}
   - {query: "AI engineer intern", tier: 2}
+  - {query: "python developer intern", tier: 2}
+  - {query: "software engineer fresher", tier: 3}
+  - {query: "SDE intern", tier: 3}
 locations:
   - {location: "Bengaluru, India", remote: false}
   - {location: "India", remote: true}
@@ -20,3 +23,4 @@ defaults:
   hours_old: 168
   country_indeed: india
 exclude_titles: ["senior", "director", "VP ", "vice president", "chief", "principal", "staff engineer", "manager", "lead "]
+max_years_required: 1   # non-internship roles asking for more years of experience are dropped

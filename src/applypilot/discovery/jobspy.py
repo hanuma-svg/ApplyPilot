@@ -16,6 +16,7 @@ from jobspy import scrape_jobs
 
 from applypilot import config
 from applypilot.database import get_connection, init_db, store_jobs
+from applypilot.discovery import relevance
 
 log = logging.getLogger(__name__)
 
@@ -119,8 +120,16 @@ def _location_ok(location: str | None, accept: list[str], reject: list[str]) -> 
 
 # -- DB storage (JobSpy DataFrame -> SQLite) ---------------------------------
 
-def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str) -> tuple[int, int]:
-    """Store JobSpy DataFrame results into the DB. Returns (new, existing)."""
+def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str,
+                         filter_cfg: dict | None = None, stats: dict | None = None) -> tuple[int, int]:
+    """Store JobSpy DataFrame results into the DB. Returns (new, existing).
+
+    Rows that fail the relevance pre-filter are skipped (reason counts go into `stats["rejected"]`).
+    Besides the exact-URL primary key, a job is a duplicate if the same company, title and city are
+    already stored under another URL (for example the same posting on another board).
+    """
+    stats = stats if stats is not None else {}
+    rejected = stats.setdefault("rejected", {})
     now = datetime.now(timezone.utc).isoformat()
     new = 0
     existing = 0
@@ -158,6 +167,15 @@ def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str) -> tup
 
         strategy = "jobspy"
 
+        verdict = relevance.evaluate(title, description, location_str, filter_cfg, bool(is_remote))
+        if not verdict["keep"]:
+            rejected[verdict["reason"]] = rejected.get(verdict["reason"], 0) + 1
+            continue
+        key = relevance.dedupe_key(company, title, location_str)
+        if key and conn.execute("SELECT 1 FROM jobs WHERE dedupe_key = ? AND url != ?", (key, url)).fetchone():
+            existing += 1
+            continue
+
         # If JobSpy gave us a full description, promote it directly
         full_description = None
         detail_scraped_at = None
@@ -171,10 +189,11 @@ def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str) -> tup
         try:
             conn.execute(
                 "INSERT INTO jobs (url, title, salary, description, location, site, strategy, discovered_at, "
-                "full_description, application_url, detail_scraped_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "full_description, application_url, detail_scraped_at, company, dedupe_key, job_level, "
+                "location_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (url, title, salary, description, location_str, site_label, strategy, now,
-                 full_description, apply_url, detail_scraped_at),
+                 full_description, apply_url, detail_scraped_at, company, key, verdict["level"],
+                 verdict["location_class"]),
             )
             new += 1
         except sqlite3.IntegrityError:
@@ -197,6 +216,7 @@ def _run_one_search(
     accept_locs: list[str],
     reject_locs: list[str],
     glassdoor_map: dict,
+    filter_cfg: dict | None = None,
 ) -> dict:
     """Run a single search query and store results in DB."""
     s = search
@@ -279,14 +299,19 @@ def _run_one_search(
     filtered = before - len(df)
 
     conn = get_connection()
-    new, existing = store_jobspy_results(conn, df, s["query"])
+    stats: dict = {}
+    new, existing = store_jobspy_results(conn, df, s["query"], filter_cfg, stats)
+    rejected = stats.get("rejected", {})
 
     msg = f"[{label}] {before} results -> {new} new, {existing} dupes"
     if filtered:
         msg += f", {filtered} filtered (location)"
+    if rejected:
+        msg += ", rejected: " + ", ".join(f"{k} x{v}" for k, v in sorted(rejected.items(), key=lambda kv: -kv[1]))
     log.info(msg)
 
-    return {"new": new, "existing": existing, "errors": 0, "filtered": filtered, "total": before, "label": label}
+    return {"new": new, "existing": existing, "errors": 0, "filtered": filtered, "total": before, "label": label,
+            "rejected": sum(rejected.values())}
 
 
 # -- Single query search -----------------------------------------------------
@@ -407,18 +432,20 @@ def _full_crawl(
     total_new = 0
     total_existing = 0
     total_errors = 0
+    total_rejected = 0
     completed = 0
 
     for s in searches:
         result = _run_one_search(
             s, sites, results_per_site, hours_old,
             proxy_config, defaults, max_retries,
-            accept_locs, reject_locs, glassdoor_map,
+            accept_locs, reject_locs, glassdoor_map, search_cfg,
         )
         completed += 1
         total_new += result["new"]
         total_existing += result["existing"]
         total_errors += result["errors"]
+        total_rejected += result.get("rejected", 0)
 
         if completed % 5 == 0 or completed == len(searches):
             log.info("Progress: %d/%d queries done (%d new, %d dupes, %d errors)",
@@ -437,6 +464,7 @@ def _full_crawl(
         "errors": total_errors,
         "db_total": db_total,
         "queries": len(searches),
+        "rejected": total_rejected,
     }
 
 

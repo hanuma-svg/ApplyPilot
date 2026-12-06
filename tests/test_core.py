@@ -298,3 +298,18 @@ def test_scheduler_skips_score_without_llm_key(data_dir, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "x")
     scheduler.run_once()
     assert seen[1][-1] == "score"
+
+
+def test_rate_limit_applies_even_if_client_ip_changes_each_request(server):
+    """Behind a proxy the visible IP can differ per request; total failures must still lock out."""
+    from applypilot import web
+    web._fails.clear()
+    codes = []
+    for i in range(web.GLOBAL_LIMIT + 2):
+        r = urllib.request.Request(server + "/login", data=b"password=bad", headers={"X-Real-Ip": f"10.0.0.{i}"})
+        try:
+            codes.append(urllib.request.urlopen(r).status)
+        except urllib.error.HTTPError as e:
+            codes.append(e.code)
+    assert codes[0] == 401 and codes[-1] == 429
+    web._fails.clear()

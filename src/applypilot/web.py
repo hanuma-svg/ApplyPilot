@@ -65,22 +65,47 @@ def check_password(supplied: str) -> bool:
 
 
 GLOBAL_KEY = "*"
+WINDOW_S = 900
 PER_IP_LIMIT = 5
-GLOBAL_LIMIT = 15  # behind a proxy the client IP may vary per request, so also cap total failures
+GLOBAL_LIMIT = 15  # total attempts across all clients; independent of any client-supplied IP
 
 
-def rate_limited(ip: str, record: bool = False) -> bool:
-    """True when this IP, or all clients together, have too many failed logins in 15 minutes."""
-    now = time.time()
+def _prune(now: float) -> None:
+    """Drop expired attempts and empty keys. Caller holds _fail_lock."""
+    for key in list(_fails):
+        live = [t for t in _fails[key] if now - t < WINDOW_S]
+        if live:
+            _fails[key] = live
+        else:
+            del _fails[key]
+
+
+def reserve_attempt(ip: str) -> float | None:
+    """Atomically claim a login attempt slot for this IP and globally.
+
+    Returns a token (needed to refund) or None when locked out. The slot is taken
+    BEFORE the password is checked, so concurrent requests cannot all pass the check
+    and then be counted afterwards.
+    """
     with _fail_lock:
-        counts = {}
+        now = time.time()
+        _prune(now)
+        if len(_fails.get(ip, ())) >= PER_IP_LIMIT or len(_fails.get(GLOBAL_KEY, ())) >= GLOBAL_LIMIT:
+            return None
+        _fails.setdefault(ip, []).append(now)
+        _fails.setdefault(GLOBAL_KEY, []).append(now)
+        return now
+
+
+def refund_attempt(ip: str, token: float) -> None:
+    """Give back a reserved slot after a successful login."""
+    with _fail_lock:
         for key in (ip, GLOBAL_KEY):
-            recent = [t for t in _fails.get(key, []) if now - t < 900]
-            if record:
-                recent.append(now)
-            _fails[key] = recent
-            counts[key] = len(recent)
-        return counts[ip] >= PER_IP_LIMIT or counts[GLOBAL_KEY] >= GLOBAL_LIMIT
+            lst = _fails.get(key)
+            if lst and token in lst:
+                lst.remove(token)
+                if not lst:
+                    del _fails[key]
 
 
 # ── data seeding ──────────────────────────────────────────────────────────
@@ -233,8 +258,10 @@ class Handler(BaseHTTPRequestHandler):
         return {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode(), keep_blank_values=True).items()}
 
     def _ip(self) -> str:
-        real = self.headers.get("X-Real-Ip")
-        return (real or self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[-1].strip()
+        # X-Real-Ip only (the header Railway documents for the client IP). X-Forwarded-For is ignored.
+        # Whether Railway's edge overwrites a client-supplied X-Real-Ip is unverified, so this value is
+        # only a per-client convenience; the global cap in reserve_attempt is the real protection.
+        return (self.headers.get("X-Real-Ip") or self.client_address[0]).strip()[:64]
 
     def _secure_cookie_attrs(self) -> str:
         secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
@@ -285,12 +312,13 @@ class Handler(BaseHTTPRequestHandler):
             form = self._form()
             if path == "/login":
                 ip = self._ip()
-                if rate_limited(ip):
+                slot = reserve_attempt(ip)
+                if slot is None:
                     return self._send(429, login_page("Too many attempts. Try again in 15 minutes."))
                 if check_password(form.get("password", "")):
+                    refund_attempt(ip, slot)
                     tok = make_token(self.key)
                     return self._redirect("/", {"Set-Cookie": f"{COOKIE}={tok}; Max-Age={SESSION_TTL}; {self._secure_cookie_attrs()}"})
-                rate_limited(ip, record=True)
                 return self._send(401, login_page("Wrong password.", configured=bool(os.environ.get("DASHBOARD_PASSWORD"))))
             if path == "/logout":
                 return self._redirect("/login", {"Set-Cookie": f"{COOKIE}=; Max-Age=0; {self._secure_cookie_attrs()}"})
@@ -329,6 +357,12 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, "not found", "text/plain")
 
 
+class _Server(ThreadingHTTPServer):
+    # stdlib default backlog is 5; bursts of simultaneous connections get reset at that size.
+    request_queue_size = 1024
+    daemon_threads = True
+
+
 def make_server(host: str, port: int) -> ThreadingHTTPServer:
     from applypilot.config import ensure_dirs, load_env
     load_env()
@@ -336,7 +370,7 @@ def make_server(host: str, port: int) -> ThreadingHTTPServer:
     seed_defaults()
     tracking.init_tracking()
     Handler.key = session_key()
-    return ThreadingHTTPServer((host, port), Handler)
+    return _Server((host, port), Handler)
 
 
 def serve(host: str = "0.0.0.0", port: int = 8080) -> None:

@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -300,16 +301,112 @@ def test_scheduler_skips_score_without_llm_key(data_dir, monkeypatch):
     assert seen[1][-1] == "score"
 
 
+def post_login(base, password, headers=None):
+    r = urllib.request.Request(base + "/login", data=urllib.parse.urlencode({"password": password}).encode(),
+                               headers=headers or {})
+    try:
+        return urllib.request.build_opener(NoRedirect).open(r).status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
 def test_rate_limit_applies_even_if_client_ip_changes_each_request(server):
-    """Behind a proxy the visible IP can differ per request; total failures must still lock out."""
+    """Behind a proxy the visible IP can differ per request; total attempts must still lock out."""
     from applypilot import web
-    web._fails.clear()
-    codes = []
-    for i in range(web.GLOBAL_LIMIT + 2):
-        r = urllib.request.Request(server + "/login", data=b"password=bad", headers={"X-Real-Ip": f"10.0.0.{i}"})
-        try:
-            codes.append(urllib.request.urlopen(r).status)
-        except urllib.error.HTTPError as e:
-            codes.append(e.code)
-    assert codes[0] == 401 and codes[-1] == 429
-    web._fails.clear()
+    codes = [post_login(server, "bad", {"X-Real-Ip": f"10.0.0.{i}"}) for i in range(web.GLOBAL_LIMIT + 2)]
+    assert codes[:web.GLOBAL_LIMIT] == [401] * web.GLOBAL_LIMIT and codes[-2:] == [429, 429]
+
+
+def test_spoofed_ip_headers_cannot_bypass_global_cap(server):
+    from applypilot import web
+    codes = [post_login(server, "bad", {"X-Real-Ip": f"spoof-{i}", "X-Forwarded-For": f"1.2.3.{i}"})
+             for i in range(60)]
+    assert codes.count(401) == web.GLOBAL_LIMIT
+    assert post_login(server, "correct horse", {"X-Real-Ip": "brand-new"}) == 429
+
+
+def test_x_forwarded_for_is_ignored(server):
+    """Rotating X-Forwarded-For must not give a client fresh per-IP attempts."""
+    from applypilot import web
+    codes = [post_login(server, "bad", {"X-Forwarded-For": f"9.9.9.{i}"}) for i in range(web.PER_IP_LIMIT + 2)]
+    assert codes[:web.PER_IP_LIMIT] == [401] * web.PER_IP_LIMIT and codes[-1] == 429
+
+
+def test_400_concurrent_failed_logins_evaluate_at_most_limit(server):
+    import concurrent.futures as cf
+
+    from applypilot import web
+    barrier = threading.Barrier(400)
+
+    def attempt(i):
+        barrier.wait()
+        return post_login(server, "bad", {"X-Real-Ip": f"10.9.{i // 250}.{i % 250}"})
+    with cf.ThreadPoolExecutor(400) as ex:
+        codes = list(ex.map(attempt, range(400)))
+    assert codes.count(401) <= web.GLOBAL_LIMIT
+    assert set(codes) <= {401, 429}
+
+
+def test_reserve_is_atomic_under_threads(data_dir):
+    """Direct limiter test with work between reserve and use, the case that exposed the old race."""
+    import concurrent.futures as cf
+
+    from applypilot import web
+    barrier = threading.Barrier(400)
+
+    def attempt(i):
+        barrier.wait()
+        slot = web.reserve_attempt(f"ip-{i}")
+        if slot is not None:
+            time.sleep(0.001)
+        return slot is not None
+    with cf.ThreadPoolExecutor(400) as ex:
+        granted = sum(ex.map(attempt, range(400)))
+    assert granted == web.GLOBAL_LIMIT
+
+
+def test_successful_login_refunds_its_attempt(server):
+    from applypilot import web
+    for _ in range(web.PER_IP_LIMIT - 1):
+        assert post_login(server, "bad") == 401
+    for _ in range(10):  # successes never consume budget
+        assert post_login(server, "correct horse") == 303
+    assert len(web._fails.get("127.0.0.1", [])) == web.PER_IP_LIMIT - 1
+    assert post_login(server, "bad") == 401  # the last allowed failure
+    assert post_login(server, "correct horse") == 429  # now locked
+
+
+def test_lockout_expires_after_15_minutes(server, monkeypatch):
+    from applypilot import web
+    for i in range(web.GLOBAL_LIMIT):
+        post_login(server, "bad", {"X-Real-Ip": f"10.4.0.{i}"})
+    assert post_login(server, "correct horse") == 429
+    real = time.time
+    monkeypatch.setattr(web.time, "time", lambda: real() + web.WINDOW_S - 5)
+    assert post_login(server, "correct horse") == 429  # not yet
+    monkeypatch.setattr(web.time, "time", lambda: real() + web.WINDOW_S + 1)
+    assert post_login(server, "correct horse") == 303
+
+
+def test_expired_entries_are_pruned(data_dir, monkeypatch):
+    from applypilot import web
+    for i in range(10):
+        web.reserve_attempt(f"old-{i}")
+    assert len(web._fails) == 11  # 10 IPs + global
+    real = time.time
+    monkeypatch.setattr(web.time, "time", lambda: real() + web.WINDOW_S + 1)
+    web.reserve_attempt("fresh")
+    assert set(web._fails) == {"fresh", web.GLOBAL_KEY}
+    assert len(web._fails[web.GLOBAL_KEY]) == 1
+
+
+def test_existing_session_keeps_working_during_lockout(server):
+    from applypilot import web
+    _, cookie = login(server)
+    for i in range(web.GLOBAL_LIMIT):
+        post_login(server, "bad", {"X-Real-Ip": f"10.6.0.{i}"})
+    assert post_login(server, "correct horse") == 429  # new logins blocked
+    s, _, _ = req(server + "/", cookie=cookie)
+    assert s == 200
+    s, _, body = req(server + "/api/applications", cookie=cookie)
+    assert s == 200 and json.loads(body) == []

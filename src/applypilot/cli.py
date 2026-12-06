@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
 from typing import Optional
 
 import typer
@@ -330,6 +332,36 @@ def dashboard() -> None:
     from applypilot.view import open_dashboard
 
     open_dashboard()
+
+
+@app.command()
+def serve(
+    port: int = typer.Option(int(os.environ.get("PORT", "8080")), help="Port to listen on."),
+    host: str = typer.Option("0.0.0.0", help="Host to bind."),
+) -> None:
+    """Serve the HTML dashboard over HTTP (for hosted deployments)."""
+    _bootstrap()
+
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from applypilot.view import generate_dashboard
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            try:
+                body = Path(generate_dashboard()).read_bytes()
+                code = 200
+            except Exception as e:  # noqa: BLE001 - keep the server alive
+                body = f"Dashboard error: {e}".encode()
+                code = 500
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    console.print(f"Serving dashboard on http://{host}:{port}")
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
 
 
 @app.command()

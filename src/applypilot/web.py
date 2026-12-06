@@ -64,14 +64,23 @@ def check_password(supplied: str) -> bool:
     return hmac.compare_digest(a, b)
 
 
+GLOBAL_KEY = "*"
+PER_IP_LIMIT = 5
+GLOBAL_LIMIT = 15  # behind a proxy the client IP may vary per request, so also cap total failures
+
+
 def rate_limited(ip: str, record: bool = False) -> bool:
+    """True when this IP, or all clients together, have too many failed logins in 15 minutes."""
     now = time.time()
     with _fail_lock:
-        recent = [t for t in _fails.get(ip, []) if now - t < 900]
-        if record:
-            recent.append(now)
-        _fails[ip] = recent
-        return len(recent) >= 5
+        counts = {}
+        for key in (ip, GLOBAL_KEY):
+            recent = [t for t in _fails.get(key, []) if now - t < 900]
+            if record:
+                recent.append(now)
+            _fails[key] = recent
+            counts[key] = len(recent)
+        return counts[ip] >= PER_IP_LIMIT or counts[GLOBAL_KEY] >= GLOBAL_LIMIT
 
 
 # ── data seeding ──────────────────────────────────────────────────────────
@@ -224,7 +233,8 @@ class Handler(BaseHTTPRequestHandler):
         return {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode(), keep_blank_values=True).items()}
 
     def _ip(self) -> str:
-        return (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[-1].strip()
+        real = self.headers.get("X-Real-Ip")
+        return (real or self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[-1].strip()
 
     def _secure_cookie_attrs(self) -> str:
         secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""

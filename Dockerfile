@@ -10,7 +10,7 @@ RUN pip install . \
 # (JobSpy results already include descriptions). Off by default to keep the image small:
 #   docker build --build-arg INSTALL_BROWSER=1 .
 ARG INSTALL_BROWSER=0
-RUN if [ "$INSTALL_BROWSER" = "1" ]; then playwright install --with-deps chromium && rm -rf /var/lib/apt/lists/*; fi
+RUN if [ "$INSTALL_BROWSER" = "1" ]; then apt-get update && apt-get install -y --no-install-recommends libatomic1 && playwright install --with-deps chromium && rm -rf /var/lib/apt/lists/*; fi
 # Data lives in a mounted volume; mount it at /data
 ENV APPLYPILOT_DIR=/data
 CMD ["python", "-m", "applypilot", "serve"]

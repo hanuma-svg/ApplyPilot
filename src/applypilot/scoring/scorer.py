@@ -70,6 +70,16 @@ def _parse_score_response(response: str) -> dict:
     return {"score": score, "keywords": keywords, "reasoning": reasoning}
 
 
+def _preferences_text() -> str:
+    """Candidate preferences (roles, locations, duration, education) from profile.json, if present."""
+    try:
+        prof = load_profile()
+    except (FileNotFoundError, ValueError):
+        return ""
+    keep = {k: prof[k] for k in ("preferences", "education") if k in prof}
+    return json.dumps(keep) if keep else ""
+
+
 def score_job(resume_text: str, job: dict) -> dict:
     """Score a single job against the resume.
 
@@ -89,7 +99,11 @@ def score_job(resume_text: str, job: dict) -> dict:
 
     messages = [
         {"role": "system", "content": SCORE_PROMPT},
-        {"role": "user", "content": f"RESUME:\n{resume_text}\n\n---\n\nJOB POSTING:\n{job_text}"},
+        {"role": "user", "content": (
+            f"RESUME:\n{resume_text}\n\n---\n\n"
+            + (f"CANDIDATE PREFERENCES (location, role type, duration, eligibility; penalise mismatches):\n"
+               f"{_preferences_text()}\n\n---\n\n" if _preferences_text() else "")
+            + f"JOB POSTING:\n{job_text}")},
     ]
 
     try:

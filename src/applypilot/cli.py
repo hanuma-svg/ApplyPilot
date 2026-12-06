@@ -339,29 +339,23 @@ def serve(
     port: int = typer.Option(int(os.environ.get("PORT", "8080")), help="Port to listen on."),
     host: str = typer.Option("0.0.0.0", help="Host to bind."),
 ) -> None:
-    """Serve the HTML dashboard over HTTP (for hosted deployments)."""
+    """Serve the authenticated web dashboard (requires DASHBOARD_PASSWORD)."""
     _bootstrap()
 
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from applypilot.web import serve as _serve
 
-    from applypilot.view import generate_dashboard
+    _serve(host, port)
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            try:
-                body = Path(generate_dashboard()).read_bytes()
-                code = 200
-            except Exception as e:  # noqa: BLE001 - keep the server alive
-                body = f"Dashboard error: {e}".encode()
-                code = 500
-            self.send_response(code)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
 
-    console.print(f"Serving dashboard on http://{host}:{port}")
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+@app.command()
+def prepare(app_id: int = typer.Argument(..., help="Tracked application id.")) -> None:
+    """Draft application answers for a tracked application (never submits)."""
+    _bootstrap()
+
+    from applypilot.prepare import prepare_application
+
+    result = prepare_application(app_id)
+    console.print(f"Application {app_id} is now '{result['status']}'. Review the draft in the dashboard.")
 
 
 @app.command()

@@ -173,7 +173,9 @@ def profile_page(msg: str = "") -> str:
     res = RESUME_PATH.read_text() if RESUME_PATH.exists() else ""
     return page("Profile", f"<h2>Profile</h2>{f'<p>{e(msg)}</p>' if msg else ''}"
                 f"<form method=post action=/profile><h3>profile.json</h3><textarea name=profile rows=22>{e(prof)}</textarea>"
-                f"<h3>Resume (plain text)</h3><textarea name=resume rows=18>{e(res)}</textarea><br><button>Save</button></form>")
+                f"<h3>Resume (plain text)</h3><textarea name=resume rows=18>{e(res)}</textarea><br><button>Save</button></form>"
+                "<p class=muted>Backup: <a href='/export'>download everything (database, profile, resume, settings)</a>. "
+                "No passwords or keys are included.</p>")
 
 
 def discovery_page(msg: str = "") -> str:
@@ -252,6 +254,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, applications_page())
             if path == "/profile":
                 return self._send(200, profile_page())
+            if path == "/export":
+                from datetime import UTC, datetime
+
+                from applypilot import backup
+                name = f"applypilot-backup-{datetime.now(UTC):%Y%m%dT%H%M%S}.zip"
+                return self._send(200, backup.create_backup(), "application/zip",
+                                  {"Content-Disposition": f'attachment; filename="{name}"'})
             if path == "/discovery":
                 return self._send(200, discovery_page())
             if path == "/discovery/log":

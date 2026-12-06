@@ -188,7 +188,7 @@ def test_forged_and_expired_tokens_rejected(data_dir):
     tok = web.make_token(key)
     assert web.verify_token(key, tok)
     assert not web.verify_token(b"other", tok)
-    assert not web.verify_token(key, tok[:-2] + "00")
+    assert not web.verify_token(key, tok[:-1] + ("0" if tok[-1] != "0" else "1"))  # always actually altered
     assert not web.verify_token(key, tok, now=1e12)
     assert not web.verify_token(key, "garbage")
 

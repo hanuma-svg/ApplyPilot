@@ -46,6 +46,11 @@ def run_once(stages: str = STAGES) -> dict:
             except subprocess.TimeoutExpired:
                 status = "error"
                 fh.write("\ntimed out\n")
+        try:  # rolling on-volume snapshot after every run; never fails the run
+            from applypilot import backup
+            backup.snapshot_local()
+        except Exception:
+            log.exception("local snapshot failed")
         log.info("discovery run %s (%s)", status, logfile)
         return {"status": status, "log": str(logfile)}
     finally:
